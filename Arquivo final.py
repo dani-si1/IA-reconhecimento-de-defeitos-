@@ -22,8 +22,15 @@ import sys
 
 import cv2 as cv
 import numpy as np
+from ultralytics import YOLO
+import matplotlib.pyplot as plt
 
-CAMINHO = r"C:\Users\danie\Pictures\Screenshots\Captura de tela 2026-11-22 161059.png"
+#colocar caminhio do modelo
+modelo = YOLO(r"C:\Users\danie\Desktop\Programados\IA\runs\yolo26n_cpu_max\weights\best.pt")   # caminho do seu modelo
+
+
+#colocar caminhio da imagem que deseja testar'
+CAMINHO = r"C:\Users\danie\Pictures\Screenshots\Captura de tela 2026-11-16 092157.png"
 
 # ---------------- Parâmetros (ou calibre com --ajustar) ----------------
 LIMIAR_S = 0          # 0 = automático (vale do histograma); ou fixo, ex.: 156
@@ -128,17 +135,32 @@ def desenhar(img, r):
     return saida
 
 
-def mapa_classes(r):
-    """Imagem 'pintada': substrato amarelo, cobre laranja, solda branca."""
-    mapa = np.empty((*r["circuito"].shape, 3), np.uint8)
-    mapa[:] = (0, 200, 255)
-    mapa[r["circuito"] > 0] = (60, 110, 230)
-    mapa[r["solda"] > 0] = (230, 230, 230)
-    return mapa
+def remover_pequenos(mascara, area_min):
+    """Apaga componentes brancos com área < area_min (ruído)."""
+    n, rotulos, stats, _ = cv.connectedComponentsWithStats(mascara, connectivity=8)
+    manter = stats[:, cv.CC_STAT_AREA] >= area_min
+    manter[0] = False  # rótulo 0 é o fundo
+    return np.where(manter[rotulos], 255, 0).astype(np.uint8)
 
 
-def ajustar(img):
-    janela = "Ajuste - ESC sai, S imprime parametros"
+def circuito_pb(r, area_min=AREA_MIN):
+    """Circuito (cobre + solda) em PRETO, resto (substrato) em BRANCO."""
+    circ = remover_pequenos(r["circuito"], area_min)                       # tira manchas de cobre soltas
+    circ = cv.bitwise_not(remover_pequenos(cv.bitwise_not(circ), area_min))  # tapa furinhos no cobre
+    return cv.bitwise_not(circ)  # inverte: circuito preto, fundo branco
+
+
+def salvar(caminho, imagem):
+    # imencode + tofile salva mesmo com acento/ç no caminho (cv.imwrite falha nisso no Windows)
+    ext = "." + caminho.rsplit(".", 1)[-1]
+    ok, buf = cv.imencode(ext, imagem)
+    if not ok:
+        raise IOError(f"Não consegui salvar: {caminho}")
+    buf.tofile(caminho)
+
+
+def ajustar(img, saida_pb):
+    janela = "Ajuste - ESC sai, S salva e imprime parametros"
     cv.namedWindow(janela, cv.WINDOW_NORMAL)
     barras = {  # nome: (inicial, máximo)
         "LimiarS": (LIMIAR_S, 255),  # 0 = automático
@@ -150,7 +172,7 @@ def ajustar(img):
     }
     for nome, (ini, maximo) in barras.items():
         cv.createTrackbar(nome, janela, ini, maximo, lambda _: None)
-    print("Esquerda = contornos | direita = classes (amarelo substrato, laranja cobre, branco solda)")
+    print("Esquerda = contornos | direita = circuito em preto e branco")
     print("LimiarS = 0 usa o automático (vale do histograma)")
 
     while True:
@@ -158,13 +180,16 @@ def ajustar(img):
         p = dict(limiar_s=v["LimiarS"], solda_b=v["SoldaB"], sombra_v=v["SombraV"],
                  mediana=v["Mediana"], kernel=v["Kernel"], area_min=v["AreaMin"])
         r = processar(img, **p)
-        cv.imshow(janela, np.hstack([desenhar(img, r), mapa_classes(r)]))
+        pb = circuito_pb(r, p["area_min"])
+        cv.imshow(janela, np.hstack([desenhar(img, r), cv.cvtColor(pb, cv.COLOR_GRAY2BGR)]))
 
         tecla = cv.waitKey(80) & 0xFF
         if tecla == 27:  # ESC
             break
         if tecla in (ord("s"), ord("S")):
-            print("\n# Cole no topo do script:")
+            salvar(saida_pb, pb)
+            print(f"\nSalvo em: {saida_pb}")
+            print("# Cole no topo do script:")
             nomes = dict(limiar_s="LIMIAR_S", solda_b="LIMIAR_SOLDA_B", sombra_v="SOMBRA_V",
                          mediana="MEDIANA", kernel="KERNEL", area_min="AREA_MIN")
             for chave, var in nomes.items():
@@ -174,16 +199,35 @@ def ajustar(img):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    img = carregar(args[0] if args else CAMINHO)
+    entrada = args[0] if args else CAMINHO
+    saida_pb = entrada.rsplit(".", 1)[0] + "_circuito_pb.png"  # salva ao lado da imagem original
+    img = carregar(entrada)
 
     if "--ajustar" in sys.argv:
-        ajustar(img)
+        ajustar(img, saida_pb)
     else:
         r = processar(img)
+        pb = circuito_pb(r)
+        salvar(saida_pb, pb)
         print(f"limiar S = {r['limiar']} | {len(r['externos'])} contornos externos, "
               f"{len(r['internos'])} internos, {len(r['soldas'])} soldas")
-        for nome, imagem in [("Contornos", desenhar(img, r)), ("Classes", mapa_classes(r))]:
+        print(f"Circuito P&B salvo em: {saida_pb}")
+        for nome, imagem in [("Contornos", desenhar(img, r)), ("Circuito P&B", pb)]:
             cv.namedWindow(nome, cv.WINDOW_NORMAL)  # janela redimensionável
             cv.imshow(nome, imagem)
-        cv.waitKey(0)
-        cv.destroyAllWindows()
+            cv.destroyAllWindows()
+       
+resultados=modelo.predict(imagem, conf=0.25, imgsz=640)
+
+r = resultados[0]
+
+# Lista as detecções
+print(f"{len(r.boxes)} detecções")
+for box in r.boxes:
+    print(modelo.names[int(box.cls)], f"{float(box.conf):.2f}")
+
+# Mostra a imagem com as caixas
+plt.figure(figsize=(10, 10))
+plt.imshow(r.plot())
+plt.axis("off")
+plt.show()
