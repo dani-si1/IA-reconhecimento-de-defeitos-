@@ -31,7 +31,7 @@ Detector de objetos que localiza e classifica **6 tipos de defeito em trilhas de
 3. [Treino](#3-treino)
 4. [Resultados](#4-resultados)
 5. [Análise do treino](#5-análise-do-treino)
-6. [Testes com imagens fora do dataset](#6-testes-com-imagens-fora-do-dataset)
+6. [Testes com placas reais](#6-testes-com-placas-reais)
 7. [Próximos passos](#7-próximos-passos)
 8. [Como reproduzir](#8-como-reproduzir)
 9. [Estrutura do repositório](#9-estrutura-do-repositório)
@@ -203,22 +203,69 @@ O `last.pt` erra menos (mais precisão e mais revocação) e só perde em justez
 
 O conjunto de "validação" aqui é o conjunto de **teste** oficial do DeepPCB, e ele foi usado também para escolher a melhor época. Isso torna os números levemente otimistas, já que não há um conjunto 100% intocado. O artigo original do DeepPCB reporta 98.6% de mAP, mas usando o par template + imagem testada e um protocolo de avaliação próprio, então os números **não são diretamente comparáveis**.
 
-## 6. Testes com imagens fora do dataset
+## 6. Testes com placas reais
 
-Para ver o comportamento fora do DeepPCB, rodei o modelo em duas imagens reais.
+### 6.1 O problema: fotos reais não se parecem com o DeepPCB
 
-| Placa montada (foto de celular) | Placa nua (imagem em tons de cinza) |
-|---|---|
-| <img src="results/testes_reais/placa_montada_foto_celular.png" width="100%"> | <img src="results/testes_reais/placa_nua_captura_tela.png" width="100%"> |
-| 11 detecções, todas **falsos positivos**: LEDs, resistores SMD e bordas foram marcados como defeito, a maioria como `short` (6 de 11). Confianças entre 0.26 e 0.66. | 10 detecções de `pin-hole`, todas em **ilhas de componentes PTH** (pad com furo de broca). Confianças entre 0.26 e 0.67. |
+Na primeira tentativa, passamos fotos de placas reais direto para o modelo e **todas as detecções foram falsos positivos**: LEDs, resistores e bordas marcados como `short`, e cada pad com furo marcado como `pin-hole`. É um caso clássico de *domain shift*: o modelo só conhece imagens **binárias, alinhadas, com cobre preto e substrato branco**, e uma foto tem cor, reflexo, sombra, solda, perspectiva e, em muitas placas caseiras, **a polaridade invertida** (cobre claro sobre fundo escuro).
 
-**Interpretação.** Os dois resultados são casos de *domain shift*, e são informativos:
+Em vez de mudar o modelo, **ajustamos as imagens**: escrevemos ferramentas de pré-processamento que transformam a foto de uma placa real numa imagem no "formato DeepPCB". Com esses ajustes, o modelo passou a conseguir ler as placas reais.
 
-- O modelo nunca viu **componentes montados, cor, sombras ou perspectiva**. Diante de algo fora da distribuição, ele cai na classe que mais gera falsos positivos também na validação (`short`).
-- Na placa nua, **a polaridade está invertida em relação ao DeepPCB**. No dataset, o cobre é preto e o substrato branco, e um pin-hole é justamente um ponto claro dentro de uma área escura. Nessa imagem o cobre aparece claro sobre substrato escuro, então cada pad com furo vira, para o modelo, "um círculo claro cercado de escuro": a assinatura de um pin-hole. A escala diferente (a imagem tem resolução bem menor que os ~48 px/mm do dataset) reforça a confusão.
-- Os dois testes usaram o limiar padrão de 0.25. A foto de celular foi passada colorida e sem pré-processamento. A placa nua foi passada em tons de cinza, **sem a binarização** (no notebook original, a imagem binarizada era calculada mas não era a que ia para o modelo) e com `imgsz=640`, enquanto o treino usou 832. Com `conf=0.5`, sobrariam 3 detecções na primeira imagem e 5 ou 6 na segunda. O `predict.py` corrige esses pontos (`--binarize` com inversão de polaridade, `imgsz=832`, `conf=0.5`), e repetir esses testes com ele é o próximo experimento.
+### 6.2 Pipeline de ajuste
 
-**Conclusão:** o modelo aprendeu bem o domínio do DeepPCB, mas não está pronto para fotos arbitrárias. Para uso real, é preciso reproduzir o pipeline de aquisição do dataset (iluminação controlada, alinhamento, binarização e resolução próxima de 48 px/mm) ou fazer fine-tuning com imagens reais anotadas.
+| 1. Foto original | 2. Recorte da placa | 3. Binarização | 4. Suavização |
+|:---:|:---:|:---:|:---:|
+| <img src="results/testes_reais/pipeline_1_original.jpg" width="100%"> | <img src="results/testes_reais/pipeline_2_recortada.jpg" width="100%"> | <img src="results/testes_reais/pipeline_3_binaria_bruta.jpg" width="100%"> | <img src="results/testes_reais/pipeline_4_suavizada.jpg" width="100%"> |
+| foto de celular (12000×9000) | só a área da placa, com perspectiva corrigida | cobre → preto, substrato → branco | bordas limpas, furos e ruído removidos |
+
+Os códigos ficam em [`Codigos para leituras de imagens/`](Codigos%20para%20leituras%20de%20imagens/). Os três scripts principais têm interface gráfica (Tkinter) com sliders e pré-visualização ao vivo, para calibrar os parâmetros de cada foto, e usam a GPU via OpenCL (`cv.UMat`) quando disponível, voltando para a CPU se der erro.
+
+**[`normalizacaoDaniel.py`](Codigos%20para%20leituras%20de%20imagens/Codigos%20de%20Binarizacao%20e%20Suavizacao/normalizacaoDaniel.py): binarização por cor (HSV + Lab).** Em tons de cinza com limiar fixo de 127, o substrato e o cobre escurecido caem na mesma faixa e não se separam. O que separa de verdade é a **cor**:
+
+- o substrato amarelo tem **saturação alta** no HSV (S ≈ 190–215), e o cobre tem saturação média ou baixa (S ≈ 25–145);
+- a solda (estanho) é cinza-azulada, com **b\* baixo** no Lab;
+- o limiar de saturação é escolhido automaticamente **no vale entre os dois picos do histograma**. Isso funciona melhor que Otsu aqui, porque o reflexo no cobre cria uma cauda no histograma que puxa o Otsu para baixo;
+- depois vêm um **filtro de mediana** (apaga riscos e textura do cobre), **abertura e fechamento morfológicos** (removem pontos soltos e tapam furinhos) e a remoção de manchas menores que uma área mínima. A saída é o circuito em preto sobre fundo branco.
+
+**[`normalizacaoHenrique.py`](Codigos%20para%20leituras%20de%20imagens/Codigos%20de%20Binarizacao%20e%20Suavizacao/normalizacaoHenrique.py): recorte, correção de perspectiva e binarização adaptativa.**
+
+- **Recorte automático:** cria uma máscara HSV com as cores típicas de placa (fenolite marrom ou FR-4 verde), pega o maior contorno, aproxima por um quadrilátero (`approxPolyDP`) e aplica `warpPerspective`, de modo que a placa fique "de frente" e ocupe a imagem inteira.
+- **"Achatar" a foto:** filtro **bilateral** seguido de **Mean Shift** (`pyrMeanShiftFiltering`), que transforma a textura do cobre e os reflexos em regiões de cor uniforme, como num desenho.
+- **Binarização adaptativa** (`adaptiveThreshold` gaussiano) no canal verde, com bloco de ~18% do menor lado da imagem. Por ser local, ela tolera iluminação desigual na foto. Depois a imagem é invertida (para o cobre ficar preto, como no DeepPCB), passa por um fechamento e tem as ilhas pequenas removidas.
+- **Modo por pontos de cor:** quando a binarização automática falha, o usuário clica em amostras de *placa*, *trilha* e *solda*. Cada pixel é classificado pela menor distância em Lab até essas amostras. O canal L tem peso 0.55, para que sombras pesem menos que a diferença de cor entre metal e substrato. Um parâmetro de viés (`C`) engrossa ou afina as trilhas. O nome do arquivo de saída registra o modo e os parâmetros usados (ex.: `fonte2Norm01CORC-03` = modo por cor, `C = −3`).
+
+**[`suavizar.py`](Codigos%20para%20leituras%20de%20imagens/Codigos%20de%20Binarizacao%20e%20Suavizacao/suavizar.py): refinamento da imagem binária.** A binarização de uma foto deixa bordas serrilhadas e muito ruído, que o modelo confundiria com defeitos. Este script:
+
+1. aplica de novo o limiar em 127, para remover artefatos de compressão JPEG;
+2. **preenche furos pequenos** e apaga manchas isoladas (componentes conexos abaixo de uma área máxima, tanto brancos quanto pretos);
+3. faz um **fechamento** para unir falhas estreitas nas trilhas e uma **abertura** para tirar rebarbas;
+4. **arredonda as curvas** das trilhas com um desfoque gaussiano seguido de novo limiar em 127;
+5. ajusta a espessura das trilhas (dilatação ou erosão), se necessário, e faz uma limpeza final.
+
+A interface mostra um mapa de diferenças (azul = região preenchida, vermelho = região removida) para conferir o que foi alterado. A saída são os arquivos `*liso.jpg`.
+
+**[`Arquivo final.py`](Arquivo%20final.py)** junta a segmentação por cor e a chamada ao modelo YOLO num único script.
+
+> **Cuidado:** a suavização e a morfologia também podem **esconder defeitos reais**. Um kernel grande pode "consertar" uma trilha rompida ou fechar um canal estreito, que é justamente o que se quer detectar. Os parâmetros precisam ser os menores que ainda limpam o ruído.
+
+### 6.3 Resultados nas placas reais
+
+| Dimmer | Botões |
+|:---:|:---:|
+| <img src="results/testes_reais/dimmer_pred.jpg" width="100%"> | <img src="results/testes_reais/botoes_pred.jpg" width="100%"> |
+| **Fonte** | **Placa "Esmeralda Interrupter"** (original, binarizada e predição) |
+| <img src="results/testes_reais/fonte2_pred.jpg" width="100%"> | <img src="results/testes_reais/daniel_original.jpg" width="100%"><br><img src="results/testes_reais/daniel_binaria.jpg" width="100%"><br><img src="results/testes_reais/daniel_pred.jpg" width="100%"> |
+
+Com as imagens ajustadas, o modelo passou a "enxergar" as fotos como placas: as detecções agora ficam **nas trilhas, nas bordas do cobre e nas ilhas**, e não mais em componentes, sombras ou reflexos. Todas as detecções mostradas têm confiança ≥ 0.50.
+
+- **Dimmer:** mistura de `mousebite`, `spur`, `open` e `pin-hole`, quase sempre em pontos onde a corrosão caseira deixou a borda do cobre irregular ou deixou restos de cobre.
+- **Botões:** quase tudo é `mousebite`. As bordas dessa placa ficaram muito serrilhadas na binarização, e uma borda "mordida" é exatamente a assinatura dessa classe.
+- **Fonte:** a binarização mais limpa e a que gerou menos detecções (2 `open`, 1 `short` e 2 `pin-hole`).
+- **Esmeralda Interrupter:** a foto original tem o **cobre claro sobre fundo escuro**. Depois da binarização por cor, a polaridade fica igual à do DeepPCB. Os `pin-hole` continuam aparecendo nos **pads com furo de broca**: um furo redondo dentro do cobre é visualmente idêntico a um pin-hole, e o modelo não tem como saber que aquele furo é intencional.
+
+**Ressalva:** essas detecções **não foram conferidas com anotações manuais**, então não há métricas de precisão ou revocação para as placas reais. Parte das marcações aponta irregularidades reais das placas caseiras, e parte vem de imperfeições da própria binarização. O próximo passo é anotar essas imagens para medir o resultado e, com elas, fazer fine-tuning do modelo.
+
+**Conclusão:** o modelo continua não funcionando em fotos cruas, mas com os ajustes (recorte, binarização por cor e suavização) ele consegue ser aplicado em **placas reais**. O caminho para uso prático é reproduzir o máximo possível do pipeline de aquisição do DeepPCB (iluminação controlada, alinhamento, binarização e resolução próxima de 48 px/mm) e complementar com fine-tuning em imagens reais anotadas.
 
 ## 7. Próximos passos
 
@@ -227,7 +274,7 @@ Para ver o comportamento fora do DeepPCB, rodei o modelo em duas imagens reais.
 3. **Atacar a oscilação de localização**: comparar SGD × AdamW, `close_mosaic` maior e `imgsz` 640 × 832 × 1024.
 4. **Usar o template**: o DeepPCB fornece a imagem sem defeito alinhada; usar a diferença template − teste como canal extra é o que o artigo original faz.
 5. **Modelos maiores com GPU** (Colab/Kaggle): YOLO26s/m em tempo viável.
-6. **Imagens reais**: montar um pequeno conjunto anotado de placas fotografadas e fazer fine-tuning.
+6. **Imagens reais**: anotar as placas já ajustadas da seção 6, medir precisão e revocação nelas e fazer fine-tuning.
 7. **Implantação em CPU**: exportar para ONNX/OpenVINO (`yolo export model=weights/best.pt format=openvino`) e medir o ganho de latência.
 
 ## 8. Como reproduzir
@@ -267,6 +314,16 @@ python src/predict.py pasta_de_fotos/ --binarize --weights weights/last.pt
 ## 9. Estrutura do repositório
 
 ```
+├── Arquivo final.py              # segmentação por cor + inferência YOLO em um script
+├── Codigos para leituras de imagens/
+│   ├── Codigos de Binarizacao e Suavizacao/
+│   │   ├── normalizacaoDaniel.py     # binarização por cor (HSV + Lab)
+│   │   ├── normalizacaoHenrique.py   # recorte, perspectiva e binarização adaptativa
+│   │   └── suavizar.py               # limpeza e suavização da imagem binária
+│   ├── Original/                 # fotos originais das placas
+│   ├── ImagensRecortadas/        # placas recortadas
+│   ├── ImagensBinariasBrutas/    # saída da binarização
+│   └── *liso.jpg, *_pred.png     # imagens suavizadas e predições do modelo
 ├── data/
 │   └── deeppcb.yaml              # classes e caminhos do dataset
 ├── src/
@@ -281,7 +338,7 @@ python src/predict.py pasta_de_fotos/ --binarize --weights weights/last.pt
     ├── yolo26n/                  # saídas da Ultralytics: curvas, matrizes, results.csv, log
     ├── yolo26m_interrompido/     # tentativa com o modelo médio (7 épocas)
     ├── analise/                  # gráficos da análise do treino
-    └── testes_reais/             # predições em imagens fora do dataset
+    └── testes_reais/             # pipeline de ajuste e predições nas placas reais
 ```
 
 ## 10. Referências e licença
